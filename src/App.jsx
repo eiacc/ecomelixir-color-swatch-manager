@@ -1,121 +1,294 @@
-import { useState } from 'react'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import heroImg from './assets/hero.png'
-import './App.css'
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { Card } from "@/components/ui/card";
+import { SidebarProvider, SidebarInset, SidebarTrigger } from "@/components/ui/sidebar";
+import { Separator } from "@/components/ui/separator";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { useHistoryState } from "./hooks/use-history-state";
 
-function App() {
-  const [count, setCount] = useState(0)
+// Extracted Components
+import { Documentation } from './components/Documentation';
+import { Toolbar } from './components/Toolbar';
+import { ActiveLocales } from './components/ActiveLocales';
+import { ColorTable } from './components/ColorTable';
+import { AppSidebar } from './components/AppSidebar';
 
+const DEFAULT_LANGS = ['en'];
+const ITEMS_PER_PAGE = 20;
+
+export default function App() {
+  // --- STATE ---
+  const [activeTab, setActiveTab] = useState('editor');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [selectedLang, setSelectedLang] = useState('');
+  const fileInputRef = useRef(null);
+
+  // Unified History State
+  const [state, setState, { undo, redo, canUndo, canRedo }] = useHistoryState({
+    languages: DEFAULT_LANGS,
+    colorData: []
+  });
+
+  const { languages, colorData } = state;
+
+  // --- ACTIONS ---
+  const handleReorderLanguages = useCallback((newLangs) => {
+    setState({ languages: newLangs, colorData });
+  }, [colorData, setState]);
+
+  const addLanguage = useCallback((code) => {
+    if (!code) return;
+
+    let newLangs;
+    if (languages.includes(code)) {
+      // Move existing to the front
+      newLangs = [code, ...languages.filter(l => l !== code)];
+    } else {
+      // Add new to the front
+      newLangs = [code, ...languages];
+    }
+
+    const newData = colorData.map(row => {
+      const updatedNames = { ...row.names };
+      if (!(code in updatedNames)) updatedNames[code] = "";
+      return { ...row, names: updatedNames };
+    });
+
+    setState({ languages: newLangs, colorData: newData });
+    setSelectedLang('');
+  }, [languages, colorData, setState]);
+
+  const removeLanguage = useCallback((code) => {
+    if (languages.length <= 1) return alert("Must retain at least one column.");
+    if (confirm(`Remove the entire ${code} locale?`)) {
+      setState({
+        languages: languages.filter(l => l !== code),
+        colorData
+      });
+    }
+  }, [languages, colorData, setState]);
+
+  const addColorRow = useCallback(() => {
+    const names = {};
+    languages.forEach(l => names[l] = "");
+    setState({
+      languages,
+      colorData: [{ hex: '#2563EB', names }, ...colorData] // Add to top
+    });
+  }, [languages, colorData, setState]);
+
+  const removeColorRow = useCallback((index) => {
+    const globalIndex = (currentPage - 1) * ITEMS_PER_PAGE + index;
+    if (confirm("Delete this variant?")) {
+      const newData = [...colorData];
+      newData.splice(globalIndex, 1);
+      setState({ languages, colorData: newData });
+    }
+  }, [languages, colorData, currentPage, setState]);
+
+  const updateHex = useCallback((index, newHex) => {
+    const globalIndex = (currentPage - 1) * ITEMS_PER_PAGE + index;
+    const newData = colorData.map((row, i) => 
+      i === globalIndex ? { ...row, hex: newHex } : row
+    );
+    setState({ languages, colorData: newData });
+  }, [languages, colorData, currentPage, setState]);
+
+  const updateName = useCallback((index, lang, newName) => {
+    const globalIndex = (currentPage - 1) * ITEMS_PER_PAGE + index;
+    const newData = colorData.map((row, i) => 
+      i === globalIndex ? { ...row, names: { ...row.names, [lang]: newName } } : row
+    );
+    setState({ languages, colorData: newData });
+  }, [languages, colorData, currentPage, setState]);
+
+  // --- KEYBOARD SHORTCUTS & BROWSER WARNING ---
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'z') {
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === 'y') {
+        redo();
+      }
+    };
+
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = ''; // Standard browser warning
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [undo, redo]);
+
+  // --- JSON I/O ---
+  const handleImport = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const json = JSON.parse(event.target.result);
+        let importedLangs = Object.keys(json);
+
+        const firstLang = Object.keys(json)[0];
+        const colorKeys = Object.keys(json[firstLang]);
+
+        const parsedData = colorKeys.map((key, idx) => {
+          const row = { hex: json[firstLang][key].toUpperCase(), names: {} };
+          importedLangs.forEach(lang => {
+            const langKeys = Object.keys(json[lang]);
+            row.names[lang] = langKeys[idx] || "";
+          });
+          return row;
+        });
+
+        setState({ languages: importedLangs, colorData: parsedData });
+        setCurrentPage(1);
+      } catch (err) {
+        alert("Invalid JSON format");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = null;
+  };
+
+  const handleExport = (options = { minified: false }) => {
+    const output = {};
+    
+    languages.forEach(lang => {
+      const langOutput = {};
+      let hasData = false;
+
+      colorData.forEach(row => {
+        const rawName = row.names[lang] || "";
+        const trimmedName = rawName.trim();
+        const fallbackName = (row.names['en-US'] || "").trim();
+        
+        // Minification logic: only include if it has a unique non-empty value
+        if (options.minified) {
+          // If this locale's name is empty, we don't include it (let theme fallback)
+          if (trimmedName === "") return;
+          
+          // If this isn't en-US and is identical to en-US, we save space by skipping it
+          if (lang !== 'en-US' && trimmedName === fallbackName) return;
+        }
+
+        let finalName = trimmedName !== "" ? trimmedName : fallbackName;
+        if (!finalName || finalName === "") finalName = `variant_${row.hex.replace('#', '')}`;
+        
+        langOutput[finalName] = row.hex;
+        hasData = true;
+      });
+
+      if (hasData || !options.minified) {
+        output[lang] = langOutput;
+      }
+    });
+    
+    const jsonString = options.minified 
+      ? JSON.stringify(output) 
+      : JSON.stringify(output, null, 2);
+      
+    const blob = new Blob([jsonString], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = options.minified ? "product-colors.min.json" : "product-colors.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // --- PAGINATION ---
+  const totalPages = Math.max(1, Math.ceil(colorData.length / ITEMS_PER_PAGE));
+  const paginatedData = colorData.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
+
+  // --- RENDER ---
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <TooltipProvider>
+      <SidebarProvider>
+        <div className="flex min-h-screen w-full bg-[#050505] text-foreground font-satoshi selection:bg-primary/30 antialiased">
+          <AppSidebar activeTab={activeTab} onTabChange={setActiveTab} />
+          
+          <SidebarInset className="flex flex-col flex-1 min-w-0 bg-transparent">
+            {/* Mobile Header */}
+            <header className="flex h-16 shrink-0 items-center justify-between gap-2 border-b border-white/5 bg-[#0a0a0a]/50 backdrop-blur-md px-4 md:hidden sticky top-0 z-[60]">
+              <div className="flex items-center gap-2">
+                <SidebarTrigger className="-ml-1" />
+                <Separator orientation="vertical" className="mr-2 h-4 bg-white/5" />
+                <div className="flex items-center gap-2">
+                  <div className="w-6 h-6 rounded-lg bg-primary/20 flex items-center justify-center border border-primary/20">
+                    <div className="w-2 h-2 rounded-full bg-primary" />
+                  </div>
+                  <span className="font-black text-sm tracking-tighter antialiased">Elixir<span className="text-primary">.</span></span>
+                </div>
+              </div>
+            </header>
 
-      <div className="ticks"></div>
+            <main className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
+              {/* Ambient Background Glow */}
+              <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/5 rounded-full blur-[120px] pointer-events-none z-0" />
+              <div className="absolute bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-blue-500/5 rounded-full blur-[120px] pointer-events-none z-0" />
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+              <div className="flex-1 flex flex-col p-4 md:p-8 lg:p-12 xl:p-16 gap-6 md:gap-10 overflow-hidden relative z-10">
+                <div className="flex flex-col gap-1 mx-auto w-full max-w-7xl">
+                  <h1 className="text-3xl md:text-5xl lg:text-7xl font-black tracking-tighter italic leading-none">
+                    {activeTab === 'editor' ? 'Editor' : 'Documentation'}
+                    <span className="text-primary">.</span>
+                  </h1>
+                  <p className="max-w-2xl text-[10px] md:text-xs lg:text-sm font-bold text-muted-foreground/50 uppercase tracking-[0.3em]">
+                    {activeTab === 'editor' 
+                      ? 'Localized Theme Orchestration Engine' 
+                      : 'System Resource Library'}
+                  </p>
+                </div>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+                <div className="flex-1 flex flex-col bg-[#0a0a0a]/40 border border-white/5 rounded-[2rem] md:rounded-[3rem] overflow-hidden shadow-2xl backdrop-blur-sm mx-auto w-full max-w-7xl animate-in fade-in slide-in-from-bottom-6 duration-1000">
+                  {activeTab === 'editor' ? (
+                    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+                      <Toolbar
+                        languages={languages}
+                        selectedLang={selectedLang}
+                        onSelectLang={setSelectedLang}
+                        onAddLanguage={addLanguage}
+                        fileInputRef={fileInputRef}
+                        onImport={handleImport}
+                        onAddColor={addColorRow}
+                        onExport={handleExport}
+                        undo={undo}
+                        redo={redo}
+                        canUndo={canUndo}
+                        canRedo={canRedo}
+                      />
+                      <ActiveLocales languages={languages} onRemove={removeLanguage} />
+                      <ColorTable
+                        languages={languages}
+                        colorData={paginatedData}
+                        onUpdateHex={updateHex}
+                        onUpdateName={updateName}
+                        onRemoveRow={removeColorRow}
+                        currentPage={currentPage}
+                        totalPages={totalPages}
+                        onPageChange={setCurrentPage}
+                        onReorder={handleReorderLanguages}
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex-1 overflow-y-auto overflow-x-hidden p-6 md:p-12 scrollbar-none">
+                      <Documentation />
+                    </div>
+                  )}
+                </div>
+              </div>
+            </main>
+          </SidebarInset>
+        </div>
+      </SidebarProvider>
+    </TooltipProvider>
+  );
 }
-
-export default App
