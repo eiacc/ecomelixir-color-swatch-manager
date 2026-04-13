@@ -11,6 +11,7 @@ import { Toolbar } from './components/Toolbar';
 import { ActiveLocales } from './components/ActiveLocales';
 import { ColorTable } from './components/ColorTable';
 import { AppSidebar } from './components/AppSidebar';
+import { SafeExportDialog } from './components/SafeExportDialog';
 
 const DEFAULT_LANGS = ['en'];
 const ITEMS_PER_PAGE = 20;
@@ -20,6 +21,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('editor');
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedLang, setSelectedLang] = useState('');
+  const [isExportDialogOpen, setIsExportDialogOpen] = useState(false);
+  const [pendingExportOptions, setPendingExportOptions] = useState(null);
   const fileInputRef = useRef(null);
 
   // Unified History State
@@ -136,17 +139,21 @@ export default function App() {
         const json = JSON.parse(event.target.result);
         let importedLangs = Object.keys(json);
 
-        const firstLang = Object.keys(json)[0];
-        const colorKeys = Object.keys(json[firstLang]);
-
-        const parsedData = colorKeys.map((key, idx) => {
-          const row = { hex: json[firstLang][key].toUpperCase(), names: {} };
-          importedLangs.forEach(lang => {
-            const langKeys = Object.keys(json[lang]);
-            row.names[lang] = langKeys[idx] || "";
+        // Alignment Logic: Use Hex as the unique identifier across locales
+        const hexMap = {}; // hex -> { [lang]: name }
+        
+        importedLangs.forEach(lang => {
+          Object.entries(json[lang]).forEach(([name, hex]) => {
+            const upperHex = hex.toUpperCase();
+            if (!hexMap[upperHex]) hexMap[upperHex] = {};
+            hexMap[upperHex][lang] = name;
           });
-          return row;
         });
+
+        const parsedData = Object.entries(hexMap).map(([hex, names]) => ({
+          hex,
+          names
+        }));
 
         setState({ languages: importedLangs, colorData: parsedData });
         setCurrentPage(1);
@@ -159,49 +166,70 @@ export default function App() {
   };
 
   const handleExport = (options = { minified: false }) => {
-    const output = {};
+    setPendingExportOptions(options);
+    setIsExportDialogOpen(true);
+  };
+
+  const onConfirmExport = async (type) => {
+    setIsExportDialogOpen(false);
+    const options = pendingExportOptions || { minified: false };
+    const anchorLang = languages[0] || 'en';
     
+    // Prepare the Output JSON
+    const output = {};
     languages.forEach(lang => {
       const langOutput = {};
       let hasData = false;
-
       colorData.forEach(row => {
         const rawName = row.names[lang] || "";
         const trimmedName = rawName.trim();
-        const fallbackName = (row.names['en-US'] || "").trim();
+        const fallbackName = (row.names[anchorLang] || "").trim();
         
-        // Minification logic: only include if it has a unique non-empty value
         if (options.minified) {
-          // If this locale's name is empty, we don't include it (let theme fallback)
           if (trimmedName === "") return;
-          
-          // If this isn't en-US and is identical to en-US, we save space by skipping it
-          if (lang !== 'en-US' && trimmedName === fallbackName) return;
+          if (lang !== anchorLang && trimmedName === fallbackName) return;
         }
 
         let finalName = trimmedName !== "" ? trimmedName : fallbackName;
         if (!finalName || finalName === "") finalName = `variant_${row.hex.replace('#', '')}`;
-        
         langOutput[finalName] = row.hex;
         hasData = true;
       });
-
       if (hasData || !options.minified) {
         output[lang] = langOutput;
       }
     });
-    
+
     const jsonString = options.minified 
       ? JSON.stringify(output) 
       : JSON.stringify(output, null, 2);
-      
-    const blob = new Blob([jsonString], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = options.minified ? "product-colors.min.json" : "product-colors.json";
-    a.click();
-    URL.revokeObjectURL(url);
+
+    if (type === 'replace' && 'showSaveFilePicker' in window) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: 'ecomelixir-color-swatches.json',
+          types: [{
+            description: 'JSON Files',
+            accept: { 'application/json': ['.json'] },
+          }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(jsonString);
+        await writable.close();
+      } catch (err) {
+        if (err.name !== 'AbortError') console.error("Save failed:", err);
+      }
+    } else {
+      // Standard Download Copy
+      const blob = new Blob([jsonString], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = "ecomelixir-color-swatches.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+    setPendingExportOptions(null);
   };
 
   // --- PAGINATION ---
@@ -289,6 +317,11 @@ export default function App() {
           </SidebarInset>
         </div>
       </SidebarProvider>
+      <SafeExportDialog 
+        isOpen={isExportDialogOpen} 
+        onClose={() => setIsExportDialogOpen(false)} 
+        onConfirm={onConfirmExport} 
+      />
     </TooltipProvider>
   );
 }
